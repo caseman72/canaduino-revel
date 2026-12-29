@@ -1,13 +1,14 @@
 #!/bin/sh
-# fix-mqtt-tailscale.sh — run ON the GL-AXT1800 router (root@172.16.8.1), not the Mac.
+# fix-mqtt-tailscale.sh — run ON the van router (small-slate, GL-MT3000 4.11, root@172.16.8.1), not the Mac.
+#   From a Mac: ssh small-slate 'sh -s verify' < router/fix-mqtt-tailscale.sh
 #
 # PROBLEM
 #   The MQTT broker hive.manion.org is a public A-record pointing at a Tailscale-only
 #   IP (100.77.186.118, tailnet node "machone"). The Revel ESP32 (revel-monitor) cannot
 #   run Tailscale, so it relies on this router to bridge LAN -> tailnet.
 #
-#   GL.iNet's "Allow Remote Access LAN" toggle creates the lan->tailscale0 *forwarding*,
-#   but NOT masquerade. Without masquerade, LAN clients reach hive sourced as 172.16.8.x,
+#   GL.iNet's "Allow Remote Access LAN" / "Advertise LAN Subnets" toggle creates the
+#   lan->tailscale0 *forwarding*, but NOT masquerade. Without masquerade, LAN clients reach hive sourced as 172.16.8.x,
 #   hive has no route back to the van LAN, and every reply is dropped -> Home Assistant
 #   shows "Revel Monitor: unavailable".
 #
@@ -15,11 +16,15 @@
 #   Add masquerade to the tailscale0 firewall zone (persistent in /etc/config/firewall,
 #   loaded by fw4 on every boot). Confirmed to survive reboots 2026-06-09.
 #
-#   The ONLY thing that wipes it is changing the GL.iNet Tailscale *web-UI toggles*
-#   (that regenerates the zone). If you ever flip those, re-run:  ./fix-mqtt-tailscale.sh
+#   On firmware 4.11 (small-slate) the GUI has a NAT (masquerading) toggle that sets this natively
+#   and survives reboots/toggle changes (verified 2026-10-30) — so `apply` is only a fallback;
+#   `diagnose`/`verify` are the useful modes.
+#   On 4.8.3 (the old GL-AXT1800) there was no NAT toggle, and changing the GL.iNet Tailscale
+#   *web-UI toggles* regenerated the zone and wiped masq — re-run `apply` if you ever see that.
 #
 # PREREQUISITE (set once via the GL.iNet web UI, persists):
-#   Tailscale -> "Allow Remote Access LAN" = ON  (provides the lan->tailscale0 forwarding)
+#   Tailscale -> "Advertise LAN Subnets" (4.11) / "Allow Remote Access LAN" (4.8.3) = ON
+#   (provides the lan->tailscale0 forwarding; approve 172.16.8.0/24 in the Tailscale admin console)
 #
 # USAGE
 #   ./fix-mqtt-tailscale.sh            # apply the fix (idempotent) then verify

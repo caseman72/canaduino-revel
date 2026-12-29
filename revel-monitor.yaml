@@ -150,7 +150,8 @@ interval:
           auto *w = wifi::global_wifi_component;
           if (w->is_connected()) {
             id(wifi_down_mins) = 0;
-            id(last_wifi_net) = (w->wifi_ssid() == "${wifi_secondary_ssid}") ? 1 : 2;
+            char ssid[wifi::SSID_BUFFER_SIZE];
+            id(last_wifi_net) = (strcmp(w->wifi_ssid_to(ssid), "${wifi_secondary_ssid}") == 0) ? 1 : 2;
             return;
           }
           id(wifi_down_mins) += 1;
@@ -168,12 +169,13 @@ one_wire:
     pin: 11  # Canaduino SDA/A4 = GPIO 11
 
 # Relay outputs
-# Arduino Nano ESP32: D2=GPIO5 (REL1), D4=GPIO7 (REL3), A3=GPIO4 (REL6)
+# Arduino Nano ESP32: D2=GPIO5 (REL1), D3=GPIO6 (REL2), D4=GPIO7 (REL3),
+#                     D5=GPIO8 (REL4), A2=GPIO3 (REL5), A3=GPIO4 (REL6)
 switch:
-  # REL6 = indicator light: ON whenever MQTT is disconnected (starts ON at
+  # REL2 = indicator light: ON whenever MQTT is disconnected (starts ON at
   # boot, turned off by mqtt on_connect). If the light is on, MQTT is bad.
   - platform: gpio
-    pin: 4
+    pin: 6
     name: "MQTT Status Light"
     id: mqtt_status_light
     icon: "mdi:alarm-light"
@@ -192,6 +194,27 @@ switch:
     id: starlink_power
     icon: "mdi:satellite-uplink"
     restore_mode: RESTORE_DEFAULT_OFF
+
+  # Sprinter key fob: REL4 = 3.3V power (replaces the coin cell), REL5/REL6
+  # short the unlock/lock buttons to GND. Internal: driven only by the
+  # fob_press script, so HA can't leave the fob powered. OFF at every boot.
+  - platform: gpio
+    pin: 8
+    id: fob_power
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    pin:
+      number: 3
+      ignore_strapping_warning: true
+    id: fob_unlock
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    pin: 4
+    id: fob_lock
+    internal: true
+    restore_mode: ALWAYS_OFF
 
   - platform: ble_client
     ble_client_id: battery_1
@@ -228,8 +251,139 @@ binary_sensor:
     on_release:
       - switch.turn_off: starlink_power
 
+# Key fob: power on, wait 2s, hold the button for hold_ms, wait 2s, power off.
+# then_lock adds a lock click 1s after the hold (vent: windows down a bit, lock).
+# The fob is unpowered the rest of the time so the van doesn't see a second key.
+# Queued: a press during a running sequence waits its turn, buttons never overlap.
+script:
+  - id: fob_press
+    mode: queued
+    max_runs: 2
+    parameters:
+      lock: bool
+      hold_ms: int
+      then_lock: bool
+    then:
+      - switch.turn_on: fob_power
+      - delay: 2s
+      - if:
+          condition:
+            lambda: 'return lock;'
+          then:
+            - switch.turn_on: fob_lock
+          else:
+            - switch.turn_on: fob_unlock
+      - delay: !lambda 'return hold_ms;'
+      - switch.turn_off: fob_lock
+      - switch.turn_off: fob_unlock
+      - if:
+          condition:
+            lambda: 'return then_lock;'
+          then:
+            - delay: 1s
+            - switch.turn_on: fob_lock
+            - delay: 503ms
+            - switch.turn_off: fob_lock
+      - delay: 2s
+      - switch.turn_off: fob_power
+
+# How long the fob button is held to run the windows
+number:
+  - platform: template
+    name: "Windows Down Hold Time"
+    id: windows_down_hold
+    icon: "mdi:timer-outline"
+    unit_of_measurement: "s"
+    mode: box
+    min_value: 0
+    max_value: 9
+    step: 0.5
+    initial_value: 8.5
+    restore_value: true
+    optimistic: true
+  - platform: template
+    name: "Windows Up Hold Time"
+    id: windows_up_hold
+    icon: "mdi:timer-outline"
+    unit_of_measurement: "s"
+    mode: box
+    min_value: 0
+    max_value: 9
+    step: 0.5
+    initial_value: 8.5
+    restore_value: true
+    optimistic: true
+  - platform: template
+    name: "Vent Hold Time"
+    id: vent_hold
+    icon: "mdi:timer-outline"
+    unit_of_measurement: "s"
+    mode: box
+    min_value: 0
+    max_value: 5
+    step: 0.25
+    initial_value: 2.5
+    restore_value: true
+    optimistic: true
+
 # MQTT buttons for Home Assistant
 button:
+  - platform: template
+    name: "Unlock"
+    icon: "mdi:lock-open-variant"
+    on_press:
+      - script.execute:
+          id: fob_press
+          lock: false
+          hold_ms: 503
+          then_lock: false
+  - platform: template
+    name: "Lock"
+    icon: "mdi:lock"
+    on_press:
+      - script.execute:
+          id: fob_press
+          lock: true
+          hold_ms: 503
+          then_lock: false
+  - platform: template
+    name: "Unlock & Windows Down"
+    icon: "mdi:window-open"
+    on_press:
+      - script.execute:
+          id: fob_press
+          lock: false
+          hold_ms: !lambda 'return id(windows_down_hold).state * 1000;'
+          then_lock: false
+  - platform: template
+    name: "Lock & Windows Up"
+    icon: "mdi:window-closed"
+    on_press:
+      - script.execute:
+          id: fob_press
+          lock: true
+          hold_ms: !lambda 'return id(windows_up_hold).state * 1000;'
+          then_lock: false
+  - platform: template
+    name: "Vent Windows & Lock"
+    icon: "mdi:window-open-variant"
+    on_press:
+      - script.execute:
+          id: fob_press
+          lock: false
+          hold_ms: !lambda 'return id(vent_hold).state * 1000;'
+          then_lock: true
+  # Holding lock both raises the windows and locks; 0.5s extra to close fully
+  - platform: template
+    name: "Close Vent & Lock"
+    icon: "mdi:window-closed-variant"
+    on_press:
+      - script.execute:
+          id: fob_press
+          lock: true
+          hold_ms: !lambda 'return id(vent_hold).state * 1000 + 500;'
+          then_lock: false
+
   - platform: template
     name: "P5 Button - Restart"
     id: btn_restart

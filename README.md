@@ -17,7 +17,10 @@ ESPHome-based monitor for Revel van using a Canaduino PLC and Arduino Nano ESP32
 - Starlink power via REL3, with RF remote override on DI3 (QIACHIP 433MHz relay)
 - Starlink auto-on: 5 min without WiFi turns REL3 on, unless the last network was
   AC-917 (a deliberate Starlink-off while away sticks; flag persisted across reboots)
-- MQTT trouble light on REL6 — ON whenever the broker is unreachable (no MQTT
+- Sprinter key fob control via REL4–REL6: Unlock, Lock, Unlock & Windows Down,
+  Lock & Windows Up, Vent Windows & Lock, Close Vent & Lock (fob is unpowered except
+  while a command runs)
+- MQTT trouble light on REL2 — ON whenever the broker is unreachable (no MQTT
   reboot_timeout: reboots would power-cycle Starlink)
 - WiFi diagnostics (RSSI, IP, connected SSID)
 - Dual WiFi network support with automatic failover (ESPHome `networks:` block)
@@ -38,26 +41,25 @@ Home Assistant auto-discovery enabled with MAC-based unique IDs.
 ## Router: reaching the Tailscale broker
 
 Because the broker lives on Tailscale and the ESP32 doesn't, the GL.iNet router
-(GL-AXT1800, `172.16.8.1`) has to forward and **masquerade** the van LAN into the tailnet.
-Two pieces are required:
+(GL-MT3000 Beryl AX "small-slate", firmware 4.11, `172.16.8.1`) has to forward and **masquerade**
+the van LAN into the tailnet. In the GL.iNet web UI, *Applications → Tailscale*:
 
-1. **Forwarding** — in the GL.iNet web UI: *Tailscale → "Allow Remote Access LAN" = ON*.
-   This creates the `lan → tailscale0` forwarding rule (set once, persists).
-2. **Masquerade** — *not* set by that toggle. Without it, the broker's replies have no route
-   back to the van LAN and the ESP32 shows "unavailable". Apply it on the router:
+1. **Advertise LAN Subnets = ON** — creates the `lan → tailscale0` forwarding and advertises
+   `172.16.8.0/24` (approve the route in the Tailscale admin console).
+2. **NAT (masquerading) = ON** — sets `firewall.tailscale0.masq='1'`. Without it, the broker's
+   replies have no route back to the van LAN and the ESP32 shows "unavailable".
 
-   ```sh
-   uci set firewall.tailscale0.masq='1'
-   uci commit firewall
-   /etc/init.d/firewall reload
-   ```
+Both are native GUI settings on 4.11, so they **survive reboots** and further toggle changes
+(verified 2026-10-30). Exit node and WAN access stay off.
 
-This lives in `/etc/config/firewall` and **survives reboots**. The only thing that wipes it
-is changing the Tailscale toggles in the GL.iNet web UI (that regenerates the zone) — just
-re-apply if you do.
+> **History:** the van previously ran a GL-AXT1800 on firmware 4.8.3, which had no NAT toggle —
+> masquerade had to be set by hand (`uci set firewall.tailscale0.masq='1'; uci commit firewall;
+> /etc/init.d/firewall reload`) and was wiped whenever the GUI Tailscale toggles regenerated the zone.
 
-A documented, idempotent runbook script is in [`router/fix-mqtt-tailscale.sh`](router/fix-mqtt-tailscale.sh)
-(run it *on the router*):
+The runbook script [`router/fix-mqtt-tailscale.sh`](router/fix-mqtt-tailscale.sh) still works on
+small-slate (same `172.16.8.1`) — `diagnose`/`verify` are the useful modes now; `apply` is only
+needed if the NAT toggle is ever off. Run it *on the router*, or pipe it over SSH:
+`ssh small-slate 'sh -s verify' < router/fix-mqtt-tailscale.sh`
 
 ```sh
 ./fix-mqtt-tailscale.sh diagnose   # read-only health check
@@ -74,7 +76,7 @@ mosquitto_sub -h hive.manion.org -u canaduino -t 'revel/#' -v
 ## Setup
 
 1. Copy `secrets.example.h` to `secrets.h` and fill in your credentials
-2. Flash via USB: `esphome run revel-monitor.yaml`
+2. First flash via USB: see [First Flash (USB)](#first-flash-usb)
 3. OTA updates: `./upload.sh`
 
 ## Secrets
@@ -102,13 +104,31 @@ See `secrets.example.h` for the template.
 | Van 12V (yellow) | REL3 COM (D4 / GPIO 7) | HA switch "Starlink Power", state restored on reboot |
 | Starlink module REM | REL3 NO | Contact closes when REL3 is ON → Starlink enabled |
 | RF box REM output (12V) | DI3 (D12 / GPIO 47) | Van 12V switched by QIACHIP (latching mode); PLC opto inputs rated to 24V. Rising edge → REL3 ON, falling edge → REL3 OFF |
-| Indicator light | REL6 (A3 / GPIO 4) | ON whenever MQTT is disconnected (light on = MQTT bad) |
+| Indicator light | REL2 (D3 / GPIO 6) | ON whenever MQTT is disconnected (light on = MQTT bad) |
 
 Previously the RF box output fed the Starlink module's REM directly; now the RF box
 only feeds DI3, and REL3 is the sole switch on the Starlink REM line.
 
 While DI3 is held ON, HA can still turn REL3 off; cycling the RF relay off→on
 (new rising edge) is required to turn it back on via RF.
+
+### Sprinter Key Fob
+A spare fob with wires soldered to it; REL4 stands in for the coin cell.
+
+| Connection | Canaduino Terminal | Notes |
+|------------|-------------------|-------|
+| Buck converter 3.3V | REL4 COM (D5 / GPIO 8) | 5V → 3.3V buck |
+| Fob battery + | REL4 NO | Fob is powered only while REL4 is ON |
+| Buck converter GND | REL5 COM, REL6 COM, fob battery − | |
+| Fob unlock button | REL5 NO (A2 / GPIO 3) | |
+| Fob lock button | REL6 NO (A3 / GPIO 4) | |
+
+Every command runs power on → 2s → hold button → 2s → power off. Unlock and Lock hold
+for 503ms; the windows buttons hold for "Windows Down Hold Time" / "Windows Up Hold Time"
+(0–9s, adjustable in HA, default 8.5s). Vent Windows & Lock holds unlock for "Vent Hold Time"
+(0–5s, default 2.5s), then clicks lock 1s later; each press lowers the windows further.
+Close Vent & Lock holds lock for Vent Hold Time + 0.5s. A command sent while another is running waits
+for it to finish. The three relays are not exposed to HA and are OFF at every boot.
 
 ## BLE Battery Discovery
 
@@ -131,10 +151,10 @@ Batteries use the HM-10 BLE UART service (`0xFFE0`) and send CSV data via notifi
 Connect the Nano ESP32 via USB and run:
 
 ```bash
-esphome run revel-monitor.yaml
+./upload.sh /dev/cu.usbmodemXXXX   # your serial port: ls /dev/cu.usbmodem*
 ```
 
-Select the USB/serial port when prompted.
+Use the script rather than running `esphome` directly: it passes in the values from `secrets.h`.
 
 ## License
 
