@@ -6,6 +6,7 @@ ESPHome-based monitor for Revel van using a Canaduino PLC and Arduino Nano ESP32
 
 - **Controller**: [Canaduino MEGA328 PLC](https://www.universal-solder.ca/product/canaduino-mega328-plc-100-v2-smd-for-arduino-nano/) with Arduino Nano ESP32
 - **Temperature Sensor**: DS18B20 on 1-Wire bus (GPIO 11 / Canaduino SDA/A4 terminal)
+- **GPS**: GT-U7 (NEO-6M) with an external antenna, UART on GPIO 12 (Canaduino SCL/A5 terminal)
 - **Batteries**: 3x Lithionics LiFePO4 with NeverDie BMS (BLE)
 
 ## Features
@@ -14,14 +15,16 @@ ESPHome-based monitor for Revel van using a Canaduino PLC and Arduino Nano ESP32
 - DC voltage monitoring (0-25V ADC sensor)
 - Lithionics battery monitoring via BLE (voltage, cell voltages, SOC, current, temperature, capacity)
 - Relay-controlled fan output
-- Starlink power via REL3, with RF remote override on DI3 (QIACHIP 433MHz relay)
-- Starlink auto-on: 5 min without WiFi turns REL3 on, unless the last network was
+- Starlink power via REL2, with RF remote override on DI3 (QIACHIP 433MHz relay)
+- Starlink auto-on: 5 min without WiFi turns REL2 on, unless the last network was
   AC-917 (a deliberate Starlink-off while away sticks; flag persisted across reboots)
+- Van location on the HA map (GPS, powered by REL3). GPS turns off on arriving at the home
+  network and on when joining another; the HA switch overrides until the next change
+- Fan, Starlink and GPS relays hold through reboots and OTA updates (`hold_state`)
 - Sprinter key fob control via REL4–REL6: Unlock, Lock, Unlock & Windows Down,
   Lock & Windows Up, Vent Windows & Lock, Close Vent & Lock (fob is unpowered except
   while a command runs)
-- MQTT trouble light on REL2 — ON whenever the broker is unreachable (no MQTT
-  reboot_timeout: reboots would power-cycle Starlink)
+- MQTT trouble light: the Nano's RGB LED is red whenever the broker is unreachable
 - WiFi diagnostics (RSSI, IP, connected SSID)
 - Dual WiFi network support with automatic failover (ESPHome `networks:` block)
 - Remote restart capability (P5 button)
@@ -101,16 +104,27 @@ See `secrets.example.h` for the template.
 ### Starlink Power + RF Remote Override
 | Connection | Canaduino Terminal | Notes |
 |------------|-------------------|-------|
-| Van 12V (yellow) | REL3 COM (D4 / GPIO 7) | HA switch "Starlink Power", state restored on reboot |
-| Starlink module REM | REL3 NO | Contact closes when REL3 is ON → Starlink enabled |
-| RF box REM output (12V) | DI3 (D12 / GPIO 47) | Van 12V switched by QIACHIP (latching mode); PLC opto inputs rated to 24V. Rising edge → REL3 ON, falling edge → REL3 OFF |
-| Indicator light | REL2 (D3 / GPIO 6) | ON whenever MQTT is disconnected (light on = MQTT bad) |
+| Van 12V (yellow) | REL2 COM (D3 / GPIO 6) | HA switch "Starlink Power", state restored on reboot |
+| Starlink module REM | REL2 NO | Contact closes when REL2 is ON → Starlink enabled |
+| RF box REM output (12V) | DI3 (D12 / GPIO 47) | Van 12V switched by QIACHIP (latching mode); PLC opto inputs rated to 24V. Rising edge → REL2 ON, falling edge → REL2 OFF |
 
 Previously the RF box output fed the Starlink module's REM directly; now the RF box
-only feeds DI3, and REL3 is the sole switch on the Starlink REM line.
+only feeds DI3, and REL2 is the sole switch on the Starlink REM line.
 
-While DI3 is held ON, HA can still turn REL3 off; cycling the RF relay off→on
+While DI3 is held ON, HA can still turn REL2 off; cycling the RF relay off→on
 (new rising edge) is required to turn it back on via RF.
+
+### GPS (GT-U7)
+| Connection | Canaduino Terminal | Notes |
+|------------|-------------------|-------|
+| 3.3V supply | REL3 COM (D4 / GPIO 7) | |
+| VCC | REL3 NO | HA switch "GPS Power", state restored on reboot |
+| GND | GND | |
+| TXD | SCL/A5 (GPIO 12) | 9600 baud; RXD and PPS unconnected |
+
+"GPS Status" in HA: Off, No data (powered but nothing heard: check the wiring), Searching
+(no fix yet), or Fix with the satellite count. A first fix can take several minutes with a
+clear sky.
 
 ### Sprinter Key Fob
 A spare fob with wires soldered to it; REL4 stands in for the coin cell.

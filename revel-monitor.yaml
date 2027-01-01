@@ -43,6 +43,7 @@ wifi:
     - mqtt.enable
 
 mqtt:
+  id: mqtt_hub
   broker: ${mqtt_broker}
   port: 1883
   username: ${mqtt_username}
@@ -53,12 +54,24 @@ mqtt:
   topic_prefix: revel
   idf_send_async: true
   log_topic: revel/logs
-  # No reboot on MQTT loss: a reboot blips REL3 and power-cycles Starlink, and
-  # hive being unreachable while on AC-917 is expected (use P5 restart if wedged)
+  # No reboot on MQTT loss: hive being unreachable while on AC-917 is expected
+  # (use P5 restart if wedged)
   reboot_timeout: 0s
   on_connect:
     - logger.log: "MQTT Connected!"
     - switch.turn_off: mqtt_status_light
+    # HA discovery for the van's position (ESPHome has no device_tracker). No
+    # availability topic, so the map keeps the last position when we're offline.
+    - lambda: |-
+        const std::string mac = get_mac_address();
+        id(mqtt_hub).publish_json("homeassistant/device_tracker/revel-monitor/location/config", [&mac](JsonObject root) {
+          root["name"] = "Location";
+          root["uniq_id"] = mac + "-device_tracker-location";
+          root["ic"] = "mdi:van-utility";
+          root["json_attr_t"] = "revel/location";
+          root["src_type"] = "gps";
+          root["dev"]["ids"] = mac;
+        }, 0, true);
   on_disconnect:
     - logger.log: "MQTT Disconnected!"
     - switch.turn_on: mqtt_status_light
@@ -139,10 +152,14 @@ globals:
     initial_value: '0'
 
 # Starlink auto-on: if we lose all WiFi for 5 minutes and the last network we
-# had was farmland (i.e. we drove away from home) or none at all, turn REL3 on
+# had was farmland (i.e. we drove away from home) or none at all, turn REL2 on
 # so Starlink/AC-917 comes up. Deliberately NOT triggered when the last network
 # was AC-917 — that means Starlink was intentionally shut off while away, and
 # auto-on would just undo it in a loop. Fires once per outage (== 5 check).
+#
+# GPS power follows the network: off on arriving at farmland (the shop's metal
+# roof blocks the signal), on when we join another network. Only acts on the
+# change, so the HA switch still works by hand in either place.
 interval:
   - interval: 60s
     then:
@@ -151,7 +168,11 @@ interval:
           if (w->is_connected()) {
             id(wifi_down_mins) = 0;
             char ssid[wifi::SSID_BUFFER_SIZE];
-            id(last_wifi_net) = (strcmp(w->wifi_ssid_to(ssid), "${wifi_secondary_ssid}") == 0) ? 1 : 2;
+            const int net = (strcmp(w->wifi_ssid_to(ssid), "${wifi_secondary_ssid}") == 0) ? 1 : 2;
+            if (net != id(last_wifi_net)) {
+              if (net == 1) id(gps_power).turn_off(); else id(gps_power).turn_on();
+            }
+            id(last_wifi_net) = net;
             return;
           }
           id(wifi_down_mins) += 1;
@@ -159,6 +180,30 @@ interval:
             ESP_LOGI("starlink", "No WiFi for 5 min, last network was home/none - auto-enabling Starlink");
             id(starlink_power).turn_on();
           }
+
+  # Van position for HA. Sent only while fixes are arriving; retained, so the
+  # last position stays on the map when the GPS is off.
+  - interval: 61s
+    then:
+      - lambda: |-
+          if (id(gps_hub).get_age(gps::GPS_FIELD_LOCATION) > 10000) return;
+          const auto &d = id(gps_hub).get_data();
+          id(mqtt_hub).publish_json("revel/location", [&d](JsonObject root) {
+            root["latitude"] = d.latitude_e7 / 1e7;
+            root["longitude"] = d.longitude_e7 / 1e7;
+            root["gps_accuracy"] = (int) ceilf(d.hdop() * 2.5f);  // NEO-6M: about 2.5 m at HDOP 1
+          }, 0, true);
+
+# GPS module (GT-U7 / NEO-6M): TXD -> SCL/A5 terminal = GPIO 12. RXD not wired.
+uart:
+  id: gps_uart
+  rx_pin: 12
+  baud_rate: 9600
+
+gps:
+  id: gps_hub
+  uart_id: gps_uart
+  field_age: true
 
 # 1-Wire bus for DS18B20 temperature sensor
 # Wiring: SDA/A4 terminal (data), 5V (VCC), GND
@@ -171,28 +216,46 @@ one_wire:
 # Relay outputs
 # Arduino Nano ESP32: D2=GPIO5 (REL1), D3=GPIO6 (REL2), D4=GPIO7 (REL3),
 #                     D5=GPIO8 (REL4), A2=GPIO3 (REL5), A3=GPIO4 (REL6)
+# hold_state latches the pin through a reboot or OTA, so fan, Starlink and GPS
+# don't blip. Cutting the board's power still drops them. Never on the fob relays.
 switch:
-  # REL2 = indicator light: ON whenever MQTT is disconnected (starts ON at
-  # boot, turned off by mqtt on_connect). If the light is on, MQTT is bad.
+  # Nano's RGB LED, red: ON whenever MQTT is disconnected (starts ON at boot,
+  # turned off by mqtt on_connect). Not D13's LED: that pin is also PLC input DI4.
   - platform: gpio
-    pin: 6
-    name: "MQTT Status Light"
+    pin:
+      number: 46
+      inverted: true
+      ignore_strapping_warning: true
     id: mqtt_status_light
-    icon: "mdi:alarm-light"
+    internal: true
     restore_mode: ALWAYS_ON
 
   - platform: gpio
-    pin: 5
+    pin:
+      number: 5
+      hold_state: true
     name: "Revel Fan"
     id: revel_fan
     icon: "mdi:fan"
     restore_mode: RESTORE_DEFAULT_OFF
 
   - platform: gpio
-    pin: 7
+    pin:
+      number: 6
+      hold_state: true
     name: "Starlink Power"
     id: starlink_power
     icon: "mdi:satellite-uplink"
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  # REL3 = 3.3V to the GPS module
+  - platform: gpio
+    pin:
+      number: 7
+      hold_state: true
+    name: "GPS Power"
+    id: gps_power
+    icon: "mdi:crosshairs-gps"
     restore_mode: RESTORE_DEFAULT_OFF
 
   # Sprinter key fob: REL4 = 3.3V power (replaces the coin cell), REL5/REL6
@@ -804,6 +867,17 @@ text_sensor:
       name: "WiFi Network"
       id: wifi_network
       icon: "mdi:wifi-cog"
+
+  # "No data" = powered but nothing heard (wiring), "Searching" = talking, no fix
+  - platform: template
+    name: "GPS Status"
+    icon: "mdi:satellite-variant"
+    update_interval: 15s
+    lambda: |-
+      if (!id(gps_power).state) return std::string("Off");
+      if (id(gps_hub).get_age(gps::GPS_FIELD_SATELLITES) > 10000) return std::string("No data");
+      if (id(gps_hub).get_age(gps::GPS_FIELD_LOCATION) > 10000) return std::string("Searching");
+      return "Fix, " + to_string(id(gps_hub).get_data().satellites) + " satellites";
 
   - platform: template
     name: "Battery 1 Status Code"
