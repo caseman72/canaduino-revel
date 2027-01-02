@@ -156,10 +156,6 @@ globals:
 # so Starlink/AC-917 comes up. Deliberately NOT triggered when the last network
 # was AC-917 — that means Starlink was intentionally shut off while away, and
 # auto-on would just undo it in a loop. Fires once per outage (== 5 check).
-#
-# GPS power follows the network: off on arriving at farmland (the shop's metal
-# roof blocks the signal), on when we join another network. Only acts on the
-# change, so the HA switch still works by hand in either place.
 interval:
   - interval: 60s
     then:
@@ -168,11 +164,7 @@ interval:
           if (w->is_connected()) {
             id(wifi_down_mins) = 0;
             char ssid[wifi::SSID_BUFFER_SIZE];
-            const int net = (strcmp(w->wifi_ssid_to(ssid), "${wifi_secondary_ssid}") == 0) ? 1 : 2;
-            if (net != id(last_wifi_net)) {
-              if (net == 1) id(gps_power).turn_off(); else id(gps_power).turn_on();
-            }
-            id(last_wifi_net) = net;
+            id(last_wifi_net) = (strcmp(w->wifi_ssid_to(ssid), "${wifi_secondary_ssid}") == 0) ? 1 : 2;
             return;
           }
           id(wifi_down_mins) += 1;
@@ -204,6 +196,18 @@ gps:
   id: gps_hub
   uart_id: gps_uart
   field_age: true
+  update_interval: 5s
+  # Direction of travel, 0-360 from true north. The GPS only knows it while
+  # moving, so skip it below about 3.5 mph: parked keeps the last direction.
+  course:
+    name: "GPS Direction"
+    accuracy_decimals: 0
+    filters:
+      - lambda: |-
+          if (id(gps_hub).get_age(gps::GPS_FIELD_COURSE) > 10000) return {};
+          if (id(gps_hub).get_data().speed_knots() < 3.0f) return {};
+          return x;
+      - delta: 5
 
 # 1-Wire bus for DS18B20 temperature sensor
 # Wiring: SDA/A4 terminal (data), 5V (VCC), GND
@@ -247,6 +251,12 @@ switch:
     id: starlink_power
     icon: "mdi:satellite-uplink"
     restore_mode: RESTORE_DEFAULT_OFF
+    # GPS follows Starlink: on when leaving, off when home. Skipped while the
+    # states are restored at boot, so a GPS switched by hand survives a restart.
+    on_state:
+      - lambda: |-
+          if (!App.is_setup_complete()) return;
+          if (x) id(gps_power).turn_on(); else id(gps_power).turn_off();
 
   # REL3 = 3.3V to the GPS module
   - platform: gpio
@@ -314,10 +324,23 @@ binary_sensor:
     on_release:
       - switch.turn_off: starlink_power
 
+  # Over about 5 mph by GPS; stays on 30s after stopping. Blocks the key fob.
+  # No GPS fix counts as not moving, or the fob would never work in the shop.
+  - platform: template
+    name: "Moving"
+    id: van_moving
+    device_class: moving
+    trigger_on_initial_state: true  # or HA misses the first value, sent 30s after boot
+    lambda: |-
+      return id(gps_hub).get_age(gps::GPS_FIELD_SPEED) < 10000 && id(gps_hub).get_data().speed_knots() > 4.3f;
+    filters:
+      - delayed_off: 30s
+
 # Key fob: power on, wait 2s, hold the button for hold_ms, wait 2s, power off.
 # then_lock adds a lock click 1s after the hold (vent: windows down a bit, lock).
 # The fob is unpowered the rest of the time so the van doesn't see a second key.
 # Queued: a press during a running sequence waits its turn, buttons never overlap.
+# Ignored while the van is moving.
 script:
   - id: fob_press
     mode: queued
@@ -327,28 +350,34 @@ script:
       hold_ms: int
       then_lock: bool
     then:
-      - switch.turn_on: fob_power
-      - delay: 2s
       - if:
           condition:
-            lambda: 'return lock;'
+            binary_sensor.is_on: van_moving
           then:
-            - switch.turn_on: fob_lock
+            - logger.log: "Fob press ignored: the van is moving"
           else:
-            - switch.turn_on: fob_unlock
-      - delay: !lambda 'return hold_ms;'
-      - switch.turn_off: fob_lock
-      - switch.turn_off: fob_unlock
-      - if:
-          condition:
-            lambda: 'return then_lock;'
-          then:
-            - delay: 1s
-            - switch.turn_on: fob_lock
-            - delay: 503ms
+            - switch.turn_on: fob_power
+            - delay: 2s
+            - if:
+                condition:
+                  lambda: 'return lock;'
+                then:
+                  - switch.turn_on: fob_lock
+                else:
+                  - switch.turn_on: fob_unlock
+            - delay: !lambda 'return hold_ms;'
             - switch.turn_off: fob_lock
-      - delay: 2s
-      - switch.turn_off: fob_power
+            - switch.turn_off: fob_unlock
+            - if:
+                condition:
+                  lambda: 'return then_lock;'
+                then:
+                  - delay: 1s
+                  - switch.turn_on: fob_lock
+                  - delay: 503ms
+                  - switch.turn_off: fob_lock
+            - delay: 2s
+            - switch.turn_off: fob_power
 
 # How long the fob button is held to run the windows
 number:

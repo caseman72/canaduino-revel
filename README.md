@@ -18,12 +18,13 @@ ESPHome-based monitor for Revel van using a Canaduino PLC and Arduino Nano ESP32
 - Starlink power via REL2, with RF remote override on DI3 (QIACHIP 433MHz relay)
 - Starlink auto-on: 5 min without WiFi turns REL2 on, unless the last network was
   AC-917 (a deliberate Starlink-off while away sticks; flag persisted across reboots)
-- Van location on the HA map (GPS, powered by REL3). GPS turns off on arriving at the home
-  network and on when joining another; the HA switch overrides until the next change
+- Van location on the HA map (GPS, powered by REL3). GPS turns on and off with
+  Starlink; the HA switch overrides until Starlink is next switched
 - Fan, Starlink and GPS relays hold through reboots and OTA updates (`hold_state`)
 - Sprinter key fob control via REL4–REL6: Unlock, Lock, Unlock & Windows Down,
   Lock & Windows Up, Vent Windows & Lock, Close Vent & Lock (fob is unpowered except
-  while a command runs)
+  while a command runs). Ignored while the van is moving (GPS over about 5 mph, until
+  30 s after stopping); without a GPS fix the fob always works
 - MQTT trouble light: the Nano's RGB LED is red whenever the broker is unreachable
 - WiFi diagnostics (RSSI, IP, connected SSID)
 - Dual WiFi network support with automatic failover (ESPHome `networks:` block)
@@ -125,6 +126,9 @@ While DI3 is held ON, HA can still turn REL2 off; cycling the RF relay off→on
 "GPS Status" in HA: Off, No data (powered but nothing heard: check the wiring), Searching
 (no fix yet), or Fix with the satellite count. A first fix can take several minutes with a
 clear sky.
+
+"GPS Direction" is the direction of travel in degrees from true north (0 = N, 90 = E). It
+only updates above about 3.5 mph, so a parked van keeps its last direction.
 
 ### Sprinter Key Fob
 A spare fob with wires soldered to it; REL4 stands in for the coin cell.
